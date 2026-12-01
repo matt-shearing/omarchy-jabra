@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -9,23 +10,43 @@ Panel {
   id: root
   moduleName: "contra.jabra"
   ipcTarget: "contra.jabra"
-  manageIpc: true
+  manageIpc: false
 
-  // One singleton owns Process / evdev; this widget is visual-only and
+  // One singleton owns Process / evdev / IPC; this widget is visual-only and
   // exists once per monitor.
-  readonly property var service: bar?.shell?.serviceFor("contra.jabra")
+  readonly property var service: bar && bar.shell ? bar.shell.serviceFor("contra.jabra") : null
   readonly property var status: service ? service.status : Model.emptyStatus()
   readonly property bool busy: service ? service.busy : false
   readonly property string lastError: service ? service.lastError : ""
 
-  readonly property color fg: bar ? bar.foreground : Color.foreground
-  readonly property color dim: Qt.darker(fg, 1.4)
+  readonly property color fg: Commons.Color.popups.text
+  readonly property color dim: Qt.rgba(fg.r, fg.g, fg.b, 0.58)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property color hoverFill: bar ? Style.hoverFillFor(bar.foreground, Color.accent) : "transparent"
+  readonly property color hoverFill: bar ? Style.hoverFillFor(fg, Color.accent) : "transparent"
 
   readonly property string variant: Model.normalizeVariant(setting("variant", "uc"))
+  readonly property bool hideWhenIdle: !!setting("hideWhenIdle", false)
+  readonly property bool hiddenByIdle: hideWhenIdle && !status.connected && !opened
   readonly property var sections: Model.cheatsheet(root.variant)
   readonly property var lastGesture: status.lastGesture
+
+  property var _registeredService: null
+
+  function _syncRegistration() {
+    if (_registeredService && _registeredService !== service && typeof _registeredService.unregisterPanel === "function")
+      _registeredService.unregisterPanel(root)
+    _registeredService = service
+    if (_registeredService && typeof _registeredService.registerPanel === "function")
+      _registeredService.registerPanel(root)
+  }
+
+  onServiceChanged: _syncRegistration()
+  Component.onCompleted: _syncRegistration()
+  Component.onDestruction: {
+    if (_registeredService && typeof _registeredService.unregisterPanel === "function")
+      _registeredService.unregisterPanel(root)
+    _registeredService = null
+  }
 
   property bool cursorActive: false
   property int focusIndex: 0
@@ -55,8 +76,9 @@ Panel {
     }
   }
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  visible: !root.hiddenByIdle
+  implicitWidth: root.hiddenByIdle ? 0 : button.implicitWidth
+  implicitHeight: root.hiddenByIdle ? 0 : button.implicitHeight
 
   BarIconButton {
     id: button
@@ -128,6 +150,7 @@ Panel {
                 width: Style.font.display
                 height: Style.font.display
                 text: Model.glyph()
+                textFormat: Text.PlainText
                 color: root.status.connected ? root.fg : root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.display
@@ -145,8 +168,9 @@ Panel {
             Text {
               id: batteryGlyph
               text: Model.batteryGlyph(root.status)
+              textFormat: Text.PlainText
               color: root.status.battery && root.status.battery.low
-                ? (root.bar ? root.bar.urgent : Color.urgent)
+                ? Commons.Color.urgent
                 : (root.status.connected ? root.fg : root.dim)
               font.family: root.fontFamily
               font.pixelSize: Style.font.display
@@ -163,6 +187,7 @@ Panel {
               Text {
                 width: parent.width
                 text: "Buds  " + Model.batteryLabel(root.status)
+                textFormat: Text.PlainText
                 color: root.fg
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.subtitle
@@ -172,6 +197,7 @@ Panel {
               Text {
                 width: parent.width
                 text: Model.batteryDetail(root.status)
+                textFormat: Text.PlainText
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
@@ -200,7 +226,8 @@ Panel {
             width: parent.width
             visible: root.lastError !== ""
             text: root.lastError
-            color: root.bar ? root.bar.urgent : Color.urgent
+            textFormat: Text.PlainText
+            color: Commons.Color.urgent
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
             wrapMode: Text.WordWrap
@@ -288,6 +315,7 @@ Panel {
           Text {
             width: parent.width
             text: "Factory defaults from the Evolve2 Buds manual. Sound+ MyControls can reassign music keys; Teams keys cannot."
+            textFormat: Text.PlainText
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
@@ -332,6 +360,7 @@ Panel {
                     Text {
                       width: Math.round(parent.width * 0.42)
                       text: modelData.side + " · " + modelData.gesture
+                      textFormat: Text.PlainText
                       color: root.dim
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
@@ -342,6 +371,7 @@ Panel {
                     Text {
                       width: parent.width - parent.children[0].width - parent.spacing
                       text: modelData.action
+                      textFormat: Text.PlainText
                       color: root.fg
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
@@ -358,6 +388,7 @@ Panel {
           Text {
             width: parent.width
             text: Model.hidHint(root.status)
+            textFormat: Text.PlainText
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption

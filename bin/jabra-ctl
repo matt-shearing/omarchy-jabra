@@ -203,6 +203,21 @@ def query_battery(hid_path: str, dsts: tuple[int, ...] = GNP_ADDRS) -> dict | No
     os.close(fd)
 
 
+def _empty_pulse() -> dict:
+  return {
+    "sinkName": "",
+    "sinkDescription": "",
+    "sourceName": "",
+    "sourceIndex": None,
+    "defaultSink": False,
+    "defaultSource": "",
+    "volume": 0.0,
+    "muted": False,
+    "micMuted": False,
+    "audio": False,
+  }
+
+
 def pulse_status() -> dict:
   sinks = _pactl_json("sinks")
   sources = _pactl_json("sources")
@@ -214,16 +229,8 @@ def pulse_status() -> dict:
   sink = next((s for s in sinks if _is_jabra_text(s.get("name", ""), s.get("description", "")) and "monitor" not in str(s.get("name", "")).lower()), None)
   source = next((s for s in sources if _is_jabra_text(s.get("name", ""), s.get("description", "")) and "monitor" not in str(s.get("name", "")).lower()), None)
 
-  out = {
-    "sinkName": "",
-    "sinkDescription": "",
-    "sourceName": "",
-    "defaultSink": False,
-    "volume": 0.0,
-    "muted": False,
-    "micMuted": False,
-    "audio": False,
-  }
+  out = _empty_pulse()
+  out["defaultSource"] = default_source
   if sink:
     name = str(sink.get("name") or "")
     out["sinkName"] = name
@@ -234,6 +241,7 @@ def pulse_status() -> dict:
     out["audio"] = True
   if source:
     out["sourceName"] = str(source.get("name") or "")
+    out["sourceIndex"] = source.get("index")
     out["micMuted"] = bool(source.get("mute"))
   return out
 
@@ -315,10 +323,13 @@ def snapshot(
   last_gesture: dict | None = None,
   last_battery: dict | None = None,
   probe_battery: bool = False,
+  usb: dict | None = None,
+  pulse: dict | None = None,
+  hid: dict | None = None,
 ) -> dict:
-  usb = scan_usb()
-  pulse = pulse_status()
-  hid = hidraw_status()
+  usb = scan_usb() if usb is None else usb
+  pulse = pulse_status() if pulse is None else pulse
+  hid = hidraw_status() if hid is None else hid
   connected = bool(usb) or bool(pulse.get("audio"))
   name = usb.get("name") or pulse.get("sinkDescription") or "Jabra"
   if " " in name:
@@ -501,11 +512,13 @@ def telephony_write_needed(same_state: bool, written_before: bool, force: bool) 
   return not (same_state and written_before)
 
 
-def jabra_capture_active(source_name: str) -> bool:
+def jabra_capture_active(source_name: str, source_index: int | None = None) -> bool:
   if not source_name:
     return False
-  sources = _pactl_json("sources")
-  index = next((s.get("index") for s in sources if s.get("name") == source_name), None)
+  index = source_index
+  if index is None:
+    sources = _pactl_json("sources")
+    index = next((s.get("index") for s in sources if s.get("name") == source_name), None)
   for item in _pactl_json("source-outputs"):
     props = item.get("properties") or {}
     if props.get("target.object") == source_name:
@@ -608,6 +621,13 @@ class HidSession:
     return True
 
 
+PULSE_FALLBACK_SECS = 45.0
+USB_DISCONNECTED_POLL_SECS = 3.0
+USB_CONNECTED_POLL_SECS = 5.0
+BATTERY_KNOWN_POLL_SECS = 60.0
+BATTERY_PROBE_POLL_SECS = 5.0
+
+
 def cmd_watch() -> int:
   last_json = ""
   last_gesture = None
@@ -618,11 +638,19 @@ def cmd_watch() -> int:
   hid = HidSession()
   capturing = False
   jabra_selected = False
-  next_capture = 0.0
   sub = None
   grab_until = 0.0
 
   scanned_nodes: tuple = ()
+  cached_usb: dict = {}
+  cached_pulse: dict = _empty_pulse()
+  cached_hid: dict = {"hidAccess": "missing", "hidraw": ""}
+  connected = False
+  pulse_dirty = True
+  usb_dirty = True
+  next_usb_poll = 0.0
+  next_pulse_fallback = 0.0
+  next_addr = 0
 
   def reopen():
     nonlocal ev_path, ev_dev, hotkeys, grab_until, scanned_nodes
@@ -681,6 +709,10 @@ def cmd_watch() -> int:
         sub.kill()
       except OSError:
         pass
+      try:
+        sub.wait(timeout=0.5)
+      except Exception:
+        pass
       sub = None
     import shutil
     import subprocess
@@ -699,39 +731,102 @@ def cmd_watch() -> int:
     except OSError:
       sub = None
 
-  def sync_telephony(scan: bool) -> None:
-    nonlocal capturing, jabra_selected, next_capture
+  def refresh_hid_info() -> dict:
+    nonlocal cached_hid
+    if hid.fd is not None and hid.path and os.path.exists(hid.path):
+      cached_hid = {"hidAccess": "ok", "hidraw": hid.path}
+    elif not connected:
+      hid.close()
+      cached_hid = {"hidAccess": "missing", "hidraw": ""}
+    else:
+      cached_hid = hidraw_status()
+    return cached_hid
+
+  def emit_snapshot() -> None:
+    nonlocal last_json, last_battery
+    snap = snapshot(
+      last_gesture,
+      last_battery,
+      usb=cached_usb,
+      pulse=cached_pulse,
+      hid=refresh_hid_info(),
+    )
+    if not snap.get("connected"):
+      last_battery = None
+      snap["battery"] = None
+    encoded = json.dumps(snap, separators=(",", ":"), sort_keys=True)
+    if encoded != last_json:
+      emit(snap)
+      last_json = encoded
+
+  def sync_telephony(refresh_pulse: bool) -> None:
+    nonlocal cached_pulse, capturing, jabra_selected, next_pulse_fallback, connected
     now = _now()
-    if scan or now >= next_capture:
-      pulse = pulse_status()
-      src = str(pulse.get("sourceName") or "")
-      capturing = jabra_capture_active(src)
-      next_capture = now + 1.5
-      code, default_source, _ = _run(["pactl", "get-default-source"])
-      jabra_selected = bool(src) and src == (default_source or "").strip()
+    if refresh_pulse:
+      cached_pulse = pulse_status()
+      connected = bool(cached_usb) or bool(cached_pulse.get("audio"))
+      src = str(cached_pulse.get("sourceName") or "")
+      capturing = jabra_capture_active(src, cached_pulse.get("sourceIndex")) if src else False
+      jabra_selected = bool(src) and src == str(cached_pulse.get("defaultSource") or "")
+      next_pulse_fallback = now + PULSE_FALLBACK_SECS
       # USB Mic sits at 0/5 (-9 dB) until we lift it. That is silence even
       # when PipeWire mute is off. Do this whether or not hidraw works —
       # Off-Hook still needs HID, the mixer does not.
       if capturing or jabra_selected:
         boost_jabra_capture()
-      if (capturing or jabra_selected) and src and pulse.get("micMuted"):
+      if (capturing or jabra_selected) and src and cached_pulse.get("micMuted"):
         _run(["pactl", "set-source-mute", src, "0"])
-    was_offhook = hid.telephony_offhook
-    hid.set_telephony(voice_link_wanted(capturing, jabra_selected, voxtype_recording()))
-    if was_offhook and not hid.telephony_offhook:
-      swallow_volume_sync()
+    if connected:
+      was_offhook = hid.telephony_offhook
+      hid.set_telephony(voice_link_wanted(capturing, jabra_selected, voxtype_recording()))
+      if was_offhook and not hid.telephony_offhook:
+        swallow_volume_sync()
+    else:
+      capturing = False
+      jabra_selected = False
+      hid.telephony_offhook = False
 
   reopen()
   reopen_subscribe()
-  next_poll = 0.0
-  next_addr = 0
   while True:
     now = _now()
     if grab_until > 0.0 and now >= grab_until:
       release_grab()
-    sync_telephony(False)
-    if now >= next_poll:
-      if hid.ensure() and (hid.last_query == 0.0 or now - hid.last_query >= 5.0):
+
+    if usb_dirty or now >= next_usb_poll:
+      prev_connected = connected
+      cached_usb = scan_usb()
+      if cached_usb:
+        connected = True
+        if not prev_connected:
+          pulse_dirty = True
+      else:
+        if prev_connected and not cached_pulse.get("audio"):
+          connected = False
+        elif not prev_connected and not pulse_dirty:
+          cached_pulse = _empty_pulse()
+          connected = False
+      usb_dirty = False
+      next_usb_poll = now + (USB_CONNECTED_POLL_SECS if connected else USB_DISCONNECTED_POLL_SECS)
+      # Without the dongle this used to rescan every poll: ~0.9 s of opening
+      # and closing every input node, half the watcher's life in D state.
+      if ev_dev is None and input_nodes() != scanned_nodes:
+        reopen()
+
+    need_pulse = pulse_dirty or (connected and now >= next_pulse_fallback)
+    pulse_dirty = False
+    if need_pulse:
+      sync_telephony(True)
+      if not connected:
+        cached_pulse = _empty_pulse()
+        last_battery = None
+        hid.close()
+    elif connected:
+      sync_telephony(False)
+
+    if connected:
+      bat_interval = BATTERY_KNOWN_POLL_SECS if last_battery is not None else BATTERY_PROBE_POLL_SECS
+      if hid.ensure() and (hid.last_query == 0.0 or now - hid.last_query >= bat_interval):
         if last_battery is None:
           hid.dst = GNP_ADDRS[next_addr % len(GNP_ADDRS)]
           next_addr += 1
@@ -742,19 +837,8 @@ def cmd_watch() -> int:
       if probed:
         last_battery = probed
         hid.dst = probed.get("address") or hid.dst
-      snap = snapshot(last_gesture, last_battery)
-      if not snap.get("connected"):
-        last_battery = None
-        snap["battery"] = None
-      encoded = json.dumps(snap, separators=(",", ":"), sort_keys=True)
-      if encoded != last_json:
-        emit(snap)
-        last_json = encoded
-      next_poll = now + 1.5
-      # Without the dongle this used to rescan every poll: ~0.9 s of opening
-      # and closing every input node, half the watcher's life in D state.
-      if ev_dev is None and input_nodes() != scanned_nodes:
-        reopen()
+
+    emit_snapshot()
 
     fds = []
     if ev_dev is not None:
@@ -765,26 +849,48 @@ def cmd_watch() -> int:
       fds.append(hid.fd)
     if sub is not None and sub.stdout is not None:
       fds.append(sub.stdout.fileno())
-    timeout = max(0.05, min(0.1, next_poll - _now()))
+
+    next_wake = next_usb_poll
+    if connected:
+      next_wake = min(next_wake, next_pulse_fallback)
+      if jabra_selected:
+        next_wake = min(next_wake, _now() + 0.25)
+    if grab_until > 0.0:
+      next_wake = min(next_wake, grab_until)
+    timeout = max(0.05, min(3.0, next_wake - _now()))
     try:
       ready, _w, _x = select.select(fds, [], [], timeout)
     except (OSError, ValueError):
       reopen()
       reopen_subscribe()
       hid.close()
+      usb_dirty = True
+      pulse_dirty = True
       continue
     if sub is not None and (sub.poll() is not None):
       reopen_subscribe()
     if not ready:
       continue
     if sub is not None and sub.stdout is not None and sub.stdout.fileno() in ready:
-      try:
-        line = sub.stdout.readline()
-      except OSError:
-        line = ""
-        reopen_subscribe()
-      if "source-output" in line:
-        sync_telephony(True)
+      sub_fd = sub.stdout.fileno()
+      for _ in range(64):
+        try:
+          line = sub.stdout.readline()
+        except OSError:
+          line = ""
+          reopen_subscribe()
+          break
+        if not line:
+          reopen_subscribe()
+          break
+        if (" on card" in line or " on sink" in line or " on source" in line) and ("'new'" in line or "'remove'" in line):
+          usb_dirty = True
+          pulse_dirty = True
+        elif connected and (" on sink" in line or " on source" in line or " on server" in line or " on card" in line):
+          pulse_dirty = True
+        r_more, _, _ = select.select([sub_fd], [], [], 0)
+        if not r_more:
+          break
     for dev in list(hotkeys):
       if dev.fd not in ready:
         continue
@@ -796,7 +902,7 @@ def cmd_watch() -> int:
           # Pre-empt Voxtype's stream open only when it will land on the
           # dongle mic. On a desk mic this used to hang up 0.2 s later and
           # fire the volume burst on every Right Ctrl press.
-          if event.code in (ecodes.KEY_RIGHTCTRL, ecodes.KEY_F9) and jabra_selected:
+          if connected and event.code in (ecodes.KEY_RIGHTCTRL, ecodes.KEY_F9) and jabra_selected:
             hid.set_telephony(True, force=True)
       except OSError:
         reopen()
@@ -806,9 +912,7 @@ def cmd_watch() -> int:
       if probed:
         last_battery = probed
         hid.dst = probed.get("address") or hid.dst
-        snap = snapshot(last_gesture, last_battery)
-        emit(snap)
-        last_json = json.dumps(snap, separators=(",", ":"), sort_keys=True)
+        emit_snapshot()
     if ev_dev is None or ev_dev.fd not in ready:
       continue
     try:
@@ -831,10 +935,7 @@ def cmd_watch() -> int:
           "label": key_label(key),
           "ts": time.time(),
         }
-        snap = snapshot(last_gesture, last_battery)
-        emit(snap)
-        last_json = json.dumps(snap, separators=(",", ":"), sort_keys=True)
-        next_poll = _now() + 1.5
+        emit_snapshot()
     except OSError:
       reopen()
       last_gesture = None

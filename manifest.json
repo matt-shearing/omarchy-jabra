@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "contra.jabra",
   "name": "Jabra Buds",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "contra",
   "license": "MIT",
   "description": "Charge, tap shortcuts, volume, and mute for Jabra Evolve2 Buds on a Link 390 dongle.",
@@ -38,14 +38,22 @@
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "variant": "uc"
+      "variant": "uc",
+      "hideWhenIdle": false
     },
     "schema": [
       {
         "key": "variant",
-        "type": "string",
-        "label": "Bud variant (uc or teams)",
+        "type": "enum",
+        "label": "Bud variant",
+        "options": ["uc", "teams"],
         "defaultValue": "uc"
+      },
+      {
+        "key": "hideWhenIdle",
+        "type": "boolean",
+        "label": "Hide when disconnected",
+        "defaultValue": false
       }
     ]
   }
